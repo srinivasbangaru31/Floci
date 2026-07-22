@@ -1,6 +1,7 @@
 package io.github.hectorvent.floci.services.s3;
 
 import io.github.hectorvent.floci.core.common.XmlBuilder;
+import io.github.hectorvent.floci.services.iam.IamService;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
@@ -8,14 +9,32 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
+
 @Provider
 public class PreSignedUrlFilter implements ContainerRequestFilter {
 
+    private static final String LEGACY_ACCESS_KEY_ID = "test";
+    private static final String LEGACY_SECRET_KEY = "test";
+
     private final PreSignedUrlGenerator presignGenerator;
+    private final S3Service s3Service;
+    private final IamService iamService;
 
     @Inject
-    public PreSignedUrlFilter(PreSignedUrlGenerator presignGenerator) {
+    public PreSignedUrlFilter(PreSignedUrlGenerator presignGenerator,
+                              S3Service s3Service,
+                              IamService iamService) {
         this.presignGenerator = presignGenerator;
+        this.s3Service = s3Service;
+        this.iamService = iamService;
     }
 
     @Override
@@ -56,8 +75,30 @@ public class PreSignedUrlFilter implements ContainerRequestFilter {
             return;
         }
 
-        // Optionally verify signature (if validateSignatures is enabled)
-        if (presignGenerator.shouldValidateSignatures()) {
+        // Verify signature: SigV4 when enforce-auth is enabled, custom when validateSignatures is enabled
+        if (s3Service.isAuthEnforced()) {
+            String credential = queryParams.getFirst("X-Amz-Credential");
+            String decodedCredential = URLDecoder.decode(credential, StandardCharsets.UTF_8);
+            String[] credParts = decodedCredential.split("/");
+            if (credParts.length < 5) {
+                requestContext.abortWith(errorResponse(403, "InvalidAccessKeyId",
+                        "The AWS Access Key Id you provided does not exist in our records."));
+                return;
+            }
+
+            String accessKeyId = credParts[0];
+            String secretKey = resolveSecretKey(accessKeyId);
+            if (secretKey == null) {
+                requestContext.abortWith(errorResponse(403, "InvalidAccessKeyId",
+                        "The AWS Access Key Id you provided does not exist in our records."));
+                return;
+            }
+
+            if (!verifySigV4Signature(requestContext, signature, secretKey)) {
+                requestContext.abortWith(errorResponse(403, "SignatureDoesNotMatch",
+                        "The request signature we calculated does not match the signature you provided."));
+            }
+        } else if (presignGenerator.shouldValidateSignatures()) {
             String path = requestContext.getUriInfo().getPath();
             String[] parts = path.split("/", 3);
             if (parts.length < 3) {
@@ -74,6 +115,141 @@ public class PreSignedUrlFilter implements ContainerRequestFilter {
                         "The request signature we calculated does not match the signature you provided."));
             }
         }
+    }
+
+    private boolean verifySigV4Signature(ContainerRequestContext requestContext,
+                                        String signature, String secretKey) {
+        try {
+            var queryParams = requestContext.getUriInfo().getQueryParameters();
+            String credential = queryParams.getFirst("X-Amz-Credential");
+            String amzDate = queryParams.getFirst("X-Amz-Date");
+            String signedHeaders = queryParams.getFirst("X-Amz-SignedHeaders");
+
+            String decodedCredential = URLDecoder.decode(credential, StandardCharsets.UTF_8);
+            String[] credParts = decodedCredential.split("/");
+            if (credParts.length < 5) {
+                return false;
+            }
+            String date = credParts[1];
+            String region = credParts[2];
+            String service = credParts[3];
+            String credentialScope = date + "/" + region + "/" + service + "/aws4_request";
+
+            // Build the canonical query string per SigV4: URI-encode each parameter
+            // name and value, exclude X-Amz-Signature, then sort by encoded name and
+            // then by encoded value.
+            List<String[]> encodedParams = new ArrayList<>();
+            for (var entry : queryParams.entrySet()) {
+                if ("X-Amz-Signature".equals(entry.getKey())) {
+                    continue;
+                }
+                String encodedName = awsUriEncode(entry.getKey());
+                for (String value : entry.getValue()) {
+                    encodedParams.add(new String[]{encodedName, awsUriEncode(value)});
+                }
+            }
+            encodedParams.sort((a, b) -> {
+                int byName = a[0].compareTo(b[0]);
+                return byName != 0 ? byName : a[1].compareTo(b[1]);
+            });
+            String canonicalQueryString = encodedParams.stream()
+                    .map(p -> p[0] + "=" + p[1])
+                    .collect(Collectors.joining("&"));
+
+            // Build canonical headers from signed headers
+            String host = requestContext.getUriInfo().getRequestUri().getHost();
+            int port = requestContext.getUriInfo().getRequestUri().getPort();
+            String authority = (port > 0 && port != 80 && port != 443) ? host + ":" + port : host;
+
+            StringBuilder canonicalHeaders = new StringBuilder();
+            for (String header : signedHeaders.split(";")) {
+                if ("host".equals(header)) {
+                    canonicalHeaders.append("host:").append(authority).append("\n");
+                } else {
+                    String value = requestContext.getHeaderString(header);
+                    canonicalHeaders.append(header).append(":").append(value != null ? value.trim() : "").append("\n");
+                }
+            }
+
+            // Canonical request
+            String path = requestContext.getUriInfo().getRequestUri().getRawPath();
+            String canonicalRequest = requestContext.getMethod() + "\n"
+                    + path + "\n"
+                    + canonicalQueryString + "\n"
+                    + canonicalHeaders + "\n"
+                    + signedHeaders + "\n"
+                    + "UNSIGNED-PAYLOAD";
+
+            // String to sign
+            String stringToSign = "AWS4-HMAC-SHA256\n"
+                    + amzDate + "\n"
+                    + credentialScope + "\n"
+                    + sha256Hex(canonicalRequest);
+
+            // Derive signing key and compute expected signature
+            byte[] signingKey = deriveSigningKey(secretKey, date, region, service);
+            String expectedSignature = hexEncode(hmacSha256(signingKey, stringToSign));
+
+            return MessageDigest.isEqual(
+                    expectedSignature.getBytes(StandardCharsets.UTF_8),
+                    signature.getBytes(StandardCharsets.UTF_8));
+
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String resolveSecretKey(String accessKeyId) {
+        if (LEGACY_ACCESS_KEY_ID.equals(accessKeyId)) {
+            return LEGACY_SECRET_KEY;
+        }
+        if (iamService != null) {
+            return iamService.findSecretKey(accessKeyId).orElse(null);
+        }
+        return null;
+    }
+
+    private static String awsUriEncode(String value) {
+        StringBuilder encoded = new StringBuilder();
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xFF;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_' || c == '.' || c == '~') {
+                encoded.append((char) c);
+            } else {
+                encoded.append('%').append(String.format("%02X", c));
+            }
+        }
+        return encoded.toString();
+    }
+
+    private static byte[] deriveSigningKey(String secretKey, String date, String region,
+                                           String service) throws Exception {
+        byte[] kSecret = ("AWS4" + secretKey).getBytes(StandardCharsets.UTF_8);
+        byte[] kDate = hmacSha256(kSecret, date);
+        byte[] kRegion = hmacSha256(kDate, region);
+        byte[] kService = hmacSha256(kRegion, service);
+        return hmacSha256(kService, "aws4_request");
+    }
+
+    private static byte[] hmacSha256(byte[] key, String data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String sha256Hex(String input) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        return hexEncode(digest.digest(input.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static String hexEncode(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 
     private Response errorResponse(int status, String code, String message) {
